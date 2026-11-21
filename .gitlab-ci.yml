@@ -69,7 +69,7 @@ promote:
 
 .deploy:
   stage: deploy
-  tags: [bsuir-ci-ct]
+  tags: [bsuir-ci-vm]
   script:
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
     - docker compose -p "bsuir-ci-$CI_ENVIRONMENT_NAME" -f compose.yml pull
@@ -111,14 +111,16 @@ deploy-prod:
 
 deploy-observability:
   stage: deploy
-  tags: [bsuir-ci-ct]
+  tags: [bsuir-ci-vm]
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
         - observability/**/*
+        - .gitlab-ci.yml
     - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
       changes:
         - observability/**/*
+        - .gitlab-ci.yml
       when: manual
       allow_failure: true
   script:
