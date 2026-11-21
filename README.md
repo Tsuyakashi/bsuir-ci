@@ -28,8 +28,8 @@ flowchart TB
     funnel["Tailscale Funnel relay"]
 
     subgraph host["pve-rog (Proxmox VE)"]
-        subgraph ct["CT 230 bsuir-ci-ct (Ubuntu 24.04, unprivileged LXC)<br/>tailnet: bsuir-app"]
-            runner["gitlab-runner<br/>shell executor, user deploy<br/>tag: bsuir-ci-ct"]
+        subgraph ct["VM bsuir-ci-prod (Ubuntu 26.04, SDN segment 10.64.0.0/24)<br/>tailnet: bsuir-app"]
+            runner["gitlab-runner<br/>shell executor, user gitlab-runner<br/>tag: bsuir-ci-vm"]
             docker["Docker Engine"]
             devapp["bsuir-ci-dev-app-1<br/>localhost:8081 → 80"]
             prodapp["bsuir-ci-prod-app-1<br/>localhost:8080 → 80"]
@@ -81,7 +81,7 @@ sequenceDiagram
     participant gl as GitLab
     participant sr as Shared runner
     participant reg as Registry
-    participant ct as bsuir-ci-ct runner
+    participant ct as bsuir-ci-prod runner
     participant app as Docker (dev / prod)
 
     Note over dev,app: Feature branch (GitHub Flow)
@@ -125,7 +125,7 @@ flowchart TD
     branch -- yes --> main{"branch == main?"}
 
     main -- yes --> promote[promote] --> prod[deploy-prod]
-    main -- yes --> obsmain{"changes in observability/?"}
+    main -- yes --> obsmain{"changes in observability/<br/>or .gitlab-ci.yml?"}
     obsmain -- yes --> obsdeploy[deploy-observability]
 
     main -- no --> py{"changes in python/?"}
@@ -134,7 +134,7 @@ flowchart TD
     cfg -- yes --> devdeploy
     cfg -- no --> skip2([no app jobs])
 
-    main -- no --> obsbranch{"changes in observability/?"}
+    main -- no --> obsbranch{"changes in observability/<br/>or .gitlab-ci.yml?"}
     obsbranch -- yes --> obsmanual["deploy-observability<br/>(manual)"]
 ```
 
@@ -173,8 +173,8 @@ flowchart LR
         relay["Tailscale Funnel relay"]
     end
 
-    subgraph lan["LAN 192.168.100.0/24"]
-        subgraph ct["bsuir-ci-ct (tailnet: bsuir-app)"]
+    subgraph seg["SDN segment 10.64.0.0/24 on pve-rog (SNAT)"]
+        subgraph ct["bsuir-ci-prod (tailnet: bsuir-app)"]
             runner["gitlab-runner"]
             dockerd["dockerd"]
             tsd["tailscaled<br/>Serve / Funnel"]
@@ -208,10 +208,10 @@ flowchart LR
 |---|---|---|
 | Push to feature branch (changes in `python/`) | `test` → `build` → `deploy-dev` | Tests passed, image built, deployed to dev |
 | Push to feature branch (only `compose.yml` / `.gitlab-ci.yml`) | `deploy-dev` | Existing image (`src-<tree>`) redeployed to dev with new config |
-| Push to feature branch (changes in `observability/`) | `deploy-observability` (manual) | Stack can be redeployed from the branch on demand |
+| Push to feature branch (changes in `observability/` or `.gitlab-ci.yml`) | `deploy-observability` (manual) | Stack can be redeployed from the branch on demand |
 | Push to feature branch (docs only) | — | Nothing |
 | MR merged into `main` | `promote` → `deploy-prod` | Image retagged, deployed to prod |
-| MR merged into `main` (changes in `observability/`) | `deploy-observability` | Stack redeployed, index template and Kibana objects applied |
+| MR merged into `main` (changes in `observability/` or `.gitlab-ci.yml`) | `deploy-observability` | Stack redeployed, index template and Kibana objects applied |
 | Direct push to `main` | — | Blocked by branch protection |
 
 ### Image tags
@@ -280,16 +280,18 @@ Dashboard panels: requests over time by environment, unique visitors (metric), u
 
 To change the dashboard: edit it in Kibana, then export back into the repo:
 ```
-ssh root@bsuir-app "curl -s -X POST localhost:5601/api/saved_objects/_export -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -d '{\"type\":[\"dashboard\"],\"includeReferencesDeep\":true}'" > observability/kibana/dashboards.ndjson
+ssh deploy@bsuir-app "curl -s -X POST localhost:5601/api/saved_objects/_export -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -d '{\"type\":[\"dashboard\"],\"includeReferencesDeep\":true}'" > observability/kibana/dashboards.ndjson
 ```
 
 Elasticsearch security is disabled on purpose: every port is bound to `127.0.0.1` and Kibana is reachable only by tailnet admins, so access is restricted at the network level.
 
 ## Infrastructure
 
-Single LXC `bsuir-ci-ct` (CT 230 on `pve-rog`, tailnet node `bsuir-app`, `tag:bsuir`): GitLab runner (shell executor, user `deploy`), Docker, dev and prod as separate compose projects, plus the observability stack.
+One VM `bsuir-ci-prod` on `pve-rog` in its own SDN segment `10.64.0.0/24` (SNAT out, no LAN, no direct tailnet), tailnet node `bsuir-app`, `tag:bsuir`: GitLab runner (shell executor, user `gitlab-runner` in `docker`, tag `bsuir-ci-vm`), Docker, dev and prod as separate compose projects, plus the observability stack.
 
-Prod is published to the internet via Tailscale Funnel on the node name. Dev and Kibana are tailnet-only Tailscale Services (`svc:dev-bsuir-app`, `svc:kibana-bsuir-app`) with their own names. Funnel does not support Services, hence the asymmetric setup.
+Provisioned by [`bsuir-ci-infra`](https://github.com/Tsuyakashi/bsuir-ci-infra) in one `terraform apply`: segment, VM, guest firewall, the project runner (`gitlab_user_runner`) and a single-use tailnet key; first boot registers the runner, joins the tailnet and sets up Funnel/Serve. Nothing here is configured by hand.
+
+Prod is published to the internet via Tailscale Funnel on the node name. Dev and Kibana are tailnet-only Tailscale Services (`svc:dev-bsuir-app`, `svc:kibana-bsuir-app`) with their own names. Funnel does not support Services, hence the asymmetric setup. Tailnet policy for all of it: `tailscale-acl/policy/50-bsuir.yaml`.
 
 ## Run locally
 
@@ -307,133 +309,23 @@ glab api -X DELETE projects/:id/protected_branches/main
 glab api -X POST projects/:id/protected_branches -f name=main -f push_access_level=0 -f merge_access_level=40
 ```
 
-### Create LXC
-```
-pct create 230 local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst \
-  --hostname bsuir-ci-ct \
-  --cores 3 --memory 5120 --swap 1024 \
-  --rootfs local-lvm:24 \
-  --net0 name=eth0,bridge=vmbr0,ip=dhcp \
-  --nameserver 1.1.1.1 \
-  --dev0 /dev/net/tun \
-  --unprivileged 1 \
-  --features nesting=1,keyctl=1 \
-  --ssh-public-keys ~/.ssh/authorized_keys \
-  --onboot 1 \
-  --start 1
-```
-- `--nameserver` — otherwise the CT inherits host MagicDNS (`100.100.100.100`), unreachable before Tailscale is up
-- `--dev0 /dev/net/tun` — required by Tailscale
-- `nesting=1` — required by Docker
-- 3 cores / 5 GB / 24 GB — sized for the apps plus the ELK stack
-- Elasticsearch needs `vm.max_map_count >= 262144` on the Proxmox host (not settable from an unprivileged CT); current Proxmox defaults already exceed it, check with `sysctl vm.max_map_count`
+### Infrastructure
 
-### Tailscale
-
-Order matters: ACL → tagged node → service definitions → serve/funnel.
-
-1. ACL (tailnet policy file, managed separately). Relevant parts:
-```
-"tagOwners": {
-    "tag:bsuir": ["autogroup:admin"],
-},
-"grants": [
-    {
-        "src": ["autogroup:admin"],
-        "dst": ["svc:dev-bsuir-app"],
-        "ip":  ["tcp:443"],
-    },
-    {
-        "src": ["autogroup:admin"],
-        "dst": ["svc:kibana-bsuir-app"],
-        "ip":  ["tcp:443"],
-    },
-],
-"autoApprovers": {
-    "services": {
-        "svc:dev-bsuir-app":    ["tag:bsuir"],
-        "svc:kibana-bsuir-app": ["tag:bsuir"],
-    },
-},
-"nodeAttrs": [
-    // tagged nodes are not autogroup:member, so funnel is granted separately
-    {
-        "target": ["tag:bsuir"],
-        "attr":   ["funnel"],
-    },
-],
-```
-
-2. Join the tailnet with the tag (in CT):
-```
-curl -fsSL https://tailscale.com/install.sh | sh
-tailscale up --hostname=bsuir-app --ssh --advertise-tags=tag:bsuir
-```
-For an already joined, user-owned node, changing tags requires re-authentication (`tailscale up` prints a login URL).
-
-3. Define the services in the admin console: Services → Add service → `dev-bsuir-app` and `kibana-bsuir-app`, endpoint `tcp:443` for both.
-
-4. Expose (in CT):
-```
-# prod: public via Funnel on the node name (bsuir-app.<tailnet>)
-tailscale funnel --bg 8080
-
-# dev: tailnet-only Tailscale Service (dev-bsuir-app.<tailnet>)
-tailscale serve --service=svc:dev-bsuir-app --https=443 127.0.0.1:8081
-
-# kibana: tailnet-only Tailscale Service (kibana-bsuir-app.<tailnet>)
-tailscale serve --service=svc:kibana-bsuir-app --https=443 127.0.0.1:5601
-```
+VM, runner and Tailscale: see [`bsuir-ci-infra`](https://github.com/Tsuyakashi/bsuir-ci-infra). Tailscale Services `dev-bsuir-app` / `kibana-bsuir-app` (endpoint `tcp:443`) are defined once in the admin console; grants, auto-approval and `funnel` for `tag:bsuir` live in `tailscale-acl`.
 
 If the host advertised a service before it was defined in the console, the service stays at 0 hosts. Re-advertise:
 ```
-systemctl restart tailscaled
-tailscale serve drain svc:<name> && sleep 3 && tailscale serve advertise svc:<name>
-```
-
-### Docker (in CT)
-```
-curl -fsSL https://get.docker.com | sh
-docker run --rm hello-world
-```
-
-### Deploy user and runner (in CT, as root)
-```
-useradd -m -s /bin/bash deploy
-usermod -aG docker deploy
-rm -f /home/deploy/.bash_logout   # breaks shell executor on Ubuntu
-
-curl -fsSL https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | bash
-apt install -y gitlab-runner
-gitlab-runner uninstall
-gitlab-runner install --user deploy --working-directory /home/deploy
-systemctl restart gitlab-runner
-```
-
-### Register runner
-On the workstation:
-```
-glab api -X POST user/runners \
-  -f runner_type=project_type \
-  -F project_id=$(glab api projects/:id | jq .id) \
-  -F 'tag_list=["bsuir-ci-ct"]' \
-  -F run_untagged=false \
-  -f description=bsuir-ci-ct | jq -r .token
-```
-In CT:
-```
-gitlab-runner register --non-interactive --url https://gitlab.com --token glrt-... --executor shell
-gitlab-runner verify
+ssh deploy@bsuir-app 'sudo tailscale serve drain svc:<name> && sleep 3 && sudo tailscale serve advertise svc:<name>'
 ```
 
 ### Useful checks
 ```
 # observability stack and indices
-ssh root@bsuir-app "docker compose -p bsuir-observability ps; curl -s 'localhost:9200/_cat/indices/bsuir-app-*?v'"
+ssh deploy@bsuir-app "docker compose -p bsuir-observability ps; curl -s 'localhost:9200/_cat/indices/bsuir-app-*?v'"
 
 # app access log
-ssh root@bsuir-app "docker logs bsuir-ci-prod-app-1 2>&1 | tail"
+ssh deploy@bsuir-app "docker logs bsuir-ci-prod-app-1 2>&1 | tail"
 
 # tailscale serve/funnel config
-ssh root@bsuir-app "tailscale serve status"
+ssh deploy@bsuir-app "sudo tailscale serve status"
 ```
